@@ -1,2 +1,123 @@
-# whoDeletMe
-谁删了我的好友
+# whoDeletMe — macOS 微信「谁删了我」半自动核查工具
+
+通过微信自带的「发起群聊」机制，批量核查哪些好友已经把你删除，并把结果标记、导出。
+
+> **风险与合规声明**
+> - 本工具只复现手动点击操作：调用 macOS CoreGraphics 发送鼠标/键盘事件、截屏并用系统 Vision 做 OCR；**不 Hook 微信、不破解协议、不读写微信数据库、不向任何会话发送消息**。
+> - 客户端自动化违反《微信个人账号使用规范》，存在**限制登录或封号**风险，请自行评估后再使用，脚本执行需显式加 `--confirm`。
+> - 对方若设置了「加群需验证」，也可能提示无法邀请，结果建议用一对一转账法复核（不点确认付款即可）。
+
+## 工作原理
+
+1. 点击微信「+」→「发起群聊」，拉起选人弹窗；
+2. 按名单逐个搜索昵称并勾选（每批默认 20 人，上限 30 人）；
+3. 点击「发起群聊」确认，微信会提示无法邀请的好友（即已删除你的人）；
+4. 通过截图 + Vision OCR 读取提示文本，写入 `wechat_prompts.log`；
+5. `wechat_deleted_tracker.py` 解析提示文本中的昵称，记录状态并导出 CSV / Markdown；
+6. 每批结束后**暂停**，由你手动「删除并退出」刚建的群（全程不发消息）。
+
+## 环境要求
+
+- macOS（已在 MacWechat 3.8.7、2560×1440 逻辑分辨率下实测）
+- Python 3.8+（仅标准库）
+- Xcode Command Line Tools（提供 `swiftc`、`Vision` 框架）
+- 系统设置 → 隐私与安全性 → **屏幕录制**：给运行脚本的终端授权（截屏 + OCR 必需）
+- 无需授予辅助功能权限（不依赖 System Events）
+
+## 快速开始
+
+```bash
+git clone https://github.com/DamonBBQ/whoDeletMe.git
+cd whoDeletMe
+
+# 1. 准备待查昵称，每行一个（可参考 names.txt.example）
+cp names.txt.example names.txt
+# 编辑 names.txt，填入你想核查的好友昵称
+
+# 2. 检查截屏 / OCR / 鼠标事件能力
+python3 wechat_group_check_mac.py check
+
+# 3. 截图识别当前界面，核对坐标（微信窗口移动后重跑即可自动同步）
+python3 wechat_group_check_mac.py probe
+
+# 4. 先空跑一遍确认流程
+python3 wechat_group_check_mac.py dry-run --names names.txt
+
+# 5. 正式执行（确认已知封号风险）
+python3 wechat_group_check_mac.py run --names names.txt --confirm
+
+# 6. 解析提示文本、标记并导出结果
+python3 wechat_deleted_tracker.py parse --file wechat_prompts.log
+python3 wechat_deleted_tracker.py list
+python3 wechat_deleted_tracker.py export
+```
+
+导出文件：
+- `wechat_deleted_result.csv` — 含「好友昵称 / 核查结果 / 建议备注 / 更新时间 / 备注」，`建议备注` 为 `【已删我】+ 昵称`，便于照着修改微信备注
+- `wechat_deleted_result.md` — 已删除名单 + 全部记录表格
+
+## 坐标标定
+
+脚本把控件坐标保存为**相对微信主窗口左上角的偏移**，窗口移动后运行 `probe` 或 `run` 会自动重新计算绝对坐标。
+
+默认偏移在 MacWechat 3.8.7（窗口约 1032×841）上实测通过：
+
+| 控件 | 相对偏移 | 说明 |
+| --- | --- | --- |
+| `plus` | (244, 33) | 主界面搜索框右侧「+」 |
+| `new_group` | (247, 82) | 菜单「发起群聊」（点两次：首次高亮、二次激活） |
+| `search` | (327, 184) | 选人弹窗搜索框 |
+| `done` | (557, 184) | 弹窗右上「发起群聊」确认按钮 |
+| `dialog_ok` / `cancel` | (587, 645) | 提示弹窗「确定」/ 选人弹窗「取消」 |
+
+搜索结果第一个单选圆圈相对搜索框中心偏移 `(-129, +84)`。
+
+若你的微信版本界面不同，可重新标定：
+
+```bash
+python3 wechat_group_check_mac.py probe          # 输出 OCR 识别到的控件文字与坐标
+python3 wechat_group_check_mac.py point plus 1507 486
+python3 wechat_group_check_mac.py config --batch-size 15 --ui-delay 0.6
+```
+
+`wechat_check_config.json` 会在首次运行时自动生成；想恢复默认直接删除该文件即可。
+
+## 命令速查
+
+**wechat_group_check_mac.py**
+
+| 命令 | 说明 |
+| --- | --- |
+| `check` | 检查截屏、OCR、鼠标事件能力 |
+| `probe` | 截图识别当前界面并同步坐标 |
+| `point NAME X Y` | 标定控件坐标（NAME 见上表） |
+| `config [--batch-size N] [--select-mode radio\|return] [--ui-delay S]` | 调整批次与延迟 |
+| `dry-run --names FILE` | 空跑预览，不操作微信 |
+| `run --names FILE --confirm [--auto-mark]` | 执行核查，`--auto-mark` 自动调用 tracker 解析 |
+
+**wechat_deleted_tracker.py**（纯本地记录，不接触微信）
+
+| 命令 | 说明 |
+| --- | --- |
+| `parse [--file F] [--text T] [--literal]` | 从剪贴板（macOS `pbpaste`）/ 文件 / 参数解析微信提示文本并标记 |
+| `add 张三 李四` | 手动标记已删除 |
+| `mark 张三 friend` | 修改状态：`deleted` / `friend` / `unknown` |
+| `remove 张三` | 删除记录 |
+| `list` | 按状态分组查看 |
+| `export [--out DIR]` | 导出 CSV 和 Markdown |
+
+## 文件说明
+
+- `wechat_group_check_mac.py` — 主流程：窗口定位、坐标同步、批量勾选、OCR 读取提示
+- `mac_ui.swift` — CoreGraphics 鼠标/键盘事件、窗口列表、Vision OCR 辅助工具（首次运行自动编译为 `.mac_ui_bin`）
+- `wechat_deleted_tracker.py` — 提示文本解析、状态记录、CSV / Markdown 导出
+- `names.txt.example` — 待查昵称文件示例
+- 运行期生成的文件（均已 gitignore）：`wechat_check_config.json`、`wechat_prompts.log`、`wechat_group_check.log`、`wechat_check_records.json`、`wechat_deleted_result.csv/.md`、`wechat_screen.png`、`wechat_ax_probe.txt`
+
+## 常见问题
+
+- **`check` 报「截屏失败」**：到「系统设置 → 隐私与安全性 → 屏幕录制」给终端授权，必要时重启终端。
+- **搜到昵称但没勾上**：检查 `select_offset_y`；若回车可选中，可用 `config --select-mode return`。
+- **每次点击都要点两次**：正常现象，菜单首次点击高亮，脚本已内置 `new_group_double_click`。
+- **OCR 识别有错别字**：Vision 对昵称可能识别不准，导出前请人工核对名单；`parse --literal` 可直接把纯名单当输入。
+- **没找到微信窗口**：先把微信窗口从最小化恢复，再运行 `probe`。

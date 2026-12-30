@@ -1,0 +1,19 @@
+# 编译产物
+.mac_ui_bin
+__pycache__/
+*.pyc
+
+# 运行期个人数据与日志（含好友昵称，请勿提交）
+names.txt
+wechat_check_config.json
+wechat_check_records.json
+wechat_prompts.log
+wechat_group_check.log
+wechat_deleted_result.csv
+wechat_deleted_result.md
+wechat_screen.png
+wechat_ax_probe.txt
+
+# macOS
+.DS_Store
+.Trash/
