@@ -82,6 +82,41 @@ python3 wechat_group_check_mac.py config --batch-size 15 --ui-delay 0.6
 
 `wechat_check_config.json` 会在首次运行时自动生成；想恢复默认直接删除该文件即可。
 
+## GitHub 代理配置（如访问受限）
+
+国内网络直连 GitHub 容易超时，可按自己本机的代理端口配置（下面以 Clash Verge 混合端口 `7897` 为例，替换成你的实际端口即可）。
+
+**方式一：只给 GitHub 配 HTTPS 代理（推荐，不影响其他仓库）**
+
+```bash
+git config --global http.https://github.com/.proxy http://127.0.0.1:7897
+git config --global http.version HTTP/1.1   # 若报 "Error in the HTTP2 framing layer" 时加上
+git ls-remote https://github.com/DamonBBQ/whoDeletMe.git
+```
+
+**方式二：全局 HTTPS 代理**
+
+```bash
+git config --global http.proxy http://127.0.0.1:7897
+git config --global https.proxy http://127.0.0.1:7897
+# 取消：git config --global --unset http.proxy && git config --global --unset https.proxy
+```
+
+**方式三：SSH 走 443 + 代理（22 端口被封时）**
+
+在 `~/.ssh/config` 添加：
+
+```
+Host github.com
+  HostName ssh.github.com
+  Port 443
+  User git
+  IdentityFile ~/.ssh/id_rsa
+  ProxyCommand nc -X connect -x 127.0.0.1:7897 %h %p
+```
+
+然后 `ssh -T git@github.com` 应显示 `Hi <用户名>!`。HTTPS 凭据建议用 `git config --global credential.helper osxkeychain` 交给 macOS 钥匙串管理，不要把 token 明文写进 URL。
+
 ## 命令速查
 
 **wechat_group_check_mac.py**
