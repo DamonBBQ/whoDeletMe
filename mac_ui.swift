@@ -10,6 +10,7 @@ import Vision
 //   mac_ui.swift type "文本"         # 输入 Unicode 文本
 //   mac_ui.swift ocr PNG路径         # 对截图做文字识别，输出 文本 | x,y,w,h（像素坐标）
 //   mac_ui.swift windows             # 列出所有窗口：owner | x,y,w,h | title
+//   mac_ui.swift color PNG X Y       # 读取截图像素颜色，输出 r,g,b
 
 func post(_ event: CGEvent?) {
     guard let e = event else { exit(1) }
@@ -101,6 +102,22 @@ case "ocr":
         let hh = b.height * h
         print("\(top.string) | \(Int(x)),\(Int(y)),\(Int(w)),\(Int(hh))")
     }
+
+case "color":
+    guard args.count >= 5, let x = Int(args[3]), let y = Int(args[4]) else { exit(2) }
+    let url = URL(fileURLWithPath: args[2])
+    guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+          let img = CGImageSourceCreateImageAtIndex(src, 0, nil),
+          let data = img.dataProvider?.data as Data? else {
+        fputs("无法读取截图\n", stderr); exit(1)
+    }
+    let bpp = img.bitsPerPixel / 8
+    let stride = img.bytesPerRow
+    guard bpp >= 3, x >= 0, y >= 0, x < img.width, y < img.height else { exit(2) }
+    let offset = y * stride + x * bpp
+    let bytes = [UInt8](data)
+    let b = bytes[offset], g = bytes[offset + 1], r = bytes[offset + 2]
+    print("\(r),\(g),\(b)")
 
 case "windows":
     let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
