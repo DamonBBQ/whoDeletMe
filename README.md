@@ -10,8 +10,8 @@
 ## 工作原理
 
 1. 点击微信「+」→「发起群聊」，拉起选人弹窗；
-2. 按名单逐个搜索昵称并勾选（每批默认 20 人，上限 30 人）；
-3. 点击「发起群聊」确认，微信会提示无法邀请的好友（即已删除你的人）；
+2. **默认按通讯录列表（A→Z 拼音序）直接勾选左侧圆圈**（每批默认 20 人，上限 30 人），滚动列表继续；已勾选过的人写入 `wechat_checked_names.json`，后续批次自动跳过，避免重复拉人浪费时间。需要按指定名单核查时可用 `--mode search --names names.txt` 逐个搜索；
+3. 点击「完成」建群，微信会提示无法邀请的好友（即已删除你的人）；
 4. 通过截图 + Vision OCR 读取提示文本，写入 `wechat_prompts.log`；
 5. `wechat_deleted_tracker.py` 解析提示文本中的昵称，记录状态并导出 CSV / Markdown；
 6. 每批结束后**自动退出并删除刚建的群聊**：右上角「…」→ 详情底部「退出群聊」→ 勾选「清空聊天记录」并确认 → 删除本地会话，全程不发消息、无需人工干预。若自动退群失败，脚本会暂停并提示手动处理。
@@ -30,26 +30,28 @@
 git clone https://github.com/DamonBBQ/whoDeletMe.git
 cd whoDeletMe
 
-# 1. 准备待查昵称，每行一个（可参考 names.txt.example）
-cp names.txt.example names.txt
-# 编辑 names.txt，填入你想核查的好友昵称
-
-# 2. 检查截屏 / OCR / 鼠标事件能力
+# 1. 检查截屏 / OCR / 鼠标事件能力
 python3 wechat_group_check_mac.py check
 
-# 3. 截图识别当前界面，核对坐标（微信窗口移动后重跑即可自动同步）
+# 2. 截图识别当前界面，核对坐标（微信窗口移动后重跑即可自动同步）
 python3 wechat_group_check_mac.py probe
 
-# 4. 先空跑一遍确认流程
-python3 wechat_group_check_mac.py dry-run --names names.txt
+# 3. 先空跑一遍确认流程
+python3 wechat_group_check_mac.py dry-run
 
-# 5. 正式执行（确认已知封号风险；每批自动退群、--auto-mark 自动解析本批结果）
-python3 wechat_group_check_mac.py run --names names.txt --confirm --auto-mark
+# 4. 正式执行（默认列表模式，按通讯录顺序自动勾选、自动退群、自动解析本批结果）
+python3 wechat_group_check_mac.py run --confirm --auto-mark
 
-# 6. 解析提示文本、标记并导出结果
-python3 wechat_deleted_tracker.py parse --file wechat_prompts.log
+# 5. 查看已核查名单、标记并导出结果
+python3 wechat_group_check_mac.py history
 python3 wechat_deleted_tracker.py list
 python3 wechat_deleted_tracker.py export
+```
+
+只核查指定好友时，准备名单（每行一个昵称，可参考 `names.txt.example`），加 `--names names.txt`；想恢复旧的逐个搜索模式再加 `--mode search`：
+```bash
+python3 wechat_group_check_mac.py run --names names.txt --confirm --auto-mark
+python3 wechat_group_check_mac.py run --mode search --names names.txt --confirm --auto-mark
 ```
 
 导出文件：
@@ -128,8 +130,9 @@ Host github.com
 | `probe` | 截图识别当前界面并同步坐标 |
 | `point NAME X Y` | 标定控件坐标（NAME 见上表） |
 | `config [--batch-size N] [--select-mode radio\|return] [--ui-delay S] [--search-delay S] [--batch-pause S] [--max-per-run N]` | 调整批次、延迟与单次上限 |
-| `dry-run --names FILE` | 空跑预览，不操作微信 |
-| `run --names FILE --confirm [--auto-mark] [--no-leave] [--no-pause]` | 执行核查；默认每批自动退群并删除会话，`--auto-mark` 自动解析本批提示，`--no-leave` 改为手动退群；批次间随机等待 5～7 秒，检测到风控提示立即中止 |
+| `dry-run [--mode list\|search] [--names FILE]` | 空跑预览，不操作微信 |
+| `run --confirm [--mode list\|search] [--names FILE] [--auto-mark] [--no-leave] [--no-pause]` | 执行核查；默认 `list` 模式按通讯录顺序勾选并跳过已核查，`search` 模式按名单逐个搜索；`--auto-mark` 自动解析本批提示，`--no-leave` 改为手动退群；批次间随机等待 5～7 秒，检测到风控提示立即中止 |
+| `history [--reset]` | 查看已核查名单（防重复拉人），`--reset` 清空记录后重新全量核查 |
 
 **wechat_deleted_tracker.py**（纯本地记录，不接触微信）
 
@@ -148,7 +151,7 @@ Host github.com
 - `mac_ui.swift` — CoreGraphics 鼠标/键盘/滚动事件、窗口列表、Vision OCR 辅助工具（首次运行自动编译为 `.mac_ui_bin`）
 - `wechat_deleted_tracker.py` — 提示文本解析、状态记录、CSV / Markdown 导出
 - `names.txt.example` — 待查昵称文件示例
-- 运行期生成的文件（均已 gitignore）：`wechat_check_config.json`、`wechat_prompts.log`、`wechat_group_check.log`、`wechat_check_records.json`、`wechat_deleted_result.csv/.md`、`wechat_screen.png`、`wechat_ax_probe.txt`
+- 运行期生成的文件（均已 gitignore）：`wechat_check_config.json`、`wechat_checked_names.json`（已拉过的人，用于防重复）、`wechat_prompts.log`、`wechat_group_check.log`、`wechat_check_records.json`、`wechat_deleted_result.csv/.md`、`wechat_screen.png`、`wechat_ax_probe.txt`
 
 ## 常见问题
 

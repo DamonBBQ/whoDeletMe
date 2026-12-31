@@ -22,6 +22,7 @@
 import argparse
 import json
 import random
+import re
 import subprocess
 import sys
 import time
@@ -37,6 +38,9 @@ ACTION_LOG = BASE / "wechat_group_check.log"
 PROBE_FILE = BASE / "wechat_ax_probe.txt"
 SCREEN_FILE = BASE / "wechat_screen.png"
 TRACKER = BASE / "wechat_deleted_tracker.py"
+CHECKED_FILE = BASE / "wechat_checked_names.json"
+
+GROUP_TITLES = ("联系人", "企业微信联系人", "星标朋友", "群聊", "公众号", "新的朋友", "仅聊天的朋友")
 
 POINTS = ["plus", "new_group", "search", "done", "dialog_ok", "cancel", "group_more"]
 POINT_DESC = {
@@ -87,7 +91,13 @@ DEFAULT_CONFIG = {
     },
 }
 
-PROMPT_KEYWORDS = ("无法", "不是", "好友", "邀请", "验证", "确定", "我知道了", "取消", "已选择", "完成")
+# 只匹配与「无法邀请好友入群」相关的提示，避免把按钮文字或旧群聊提示当作核查结果
+PROMPT_KEYWORDS = (
+    "无法将", "无法邀请", "无法添加", "不能邀请", "不是你的好友", "你不是",
+    "开启了朋友验证", "需对方同意", "添加你为好友", "不在你的好友列表",
+    "请重新邀请", "已删除", "邀请失败", "以下好友无法", "对方不是",
+)
+PROMPT_EXCLUDE = ("无法在已退出的群聊中发送消息", "已退出该群聊", "无法发送消息")
 RISK_KEYWORDS = ("操作频繁", "请稍后", "过于频繁", "限制", "异常", "风险")
 DIALOG_OK_KEYWORDS = ("确定", "我知道了", "好的", "知道了")
 
@@ -152,6 +162,17 @@ def ocr(path=SCREEN_FILE):
         except ValueError:
             continue
     return result
+
+
+def ocr_crop(x, y, w, h):
+    """只截取指定区域做 OCR，返回相对该区域的坐标（对小字识别更稳）"""
+    r = subprocess.run(
+        ["screencapture", "-x", "-R", f"{int(x)},{int(y)},{int(w)},{int(h)}", str(SCREEN_FILE)],
+        capture_output=True, text=True,
+    )
+    if r.returncode != 0:
+        raise RuntimeError("区域截屏失败：" + (r.stderr.strip() or "请检查屏幕录制权限"))
+    return ocr(SCREEN_FILE)
 
 
 def ocr_find(items, keywords, exclude=(), region=None, exact=False):
@@ -303,6 +324,43 @@ def load_names(path):
     return names
 
 
+def norm_name(s):
+    """昵称归一化，用于去重（忽略空白与大小写）"""
+    return "".join(ch for ch in str(s).strip() if not ch.isspace()).lower()
+
+
+def name_keys(n):
+    """从 OCR 昵称中提取可用于会话列表定位的子串"""
+    s = re.sub(r"^[^\u4e00-\u9fffA-Za-z0-9]+", "", str(n).strip())
+    return [k for k in (s[:4], s[-4:]) if len(k) >= 2]
+
+
+def load_checked():
+    """读取已核查名单：{归一化昵称: {name, checked_at}}"""
+    if not CHECKED_FILE.exists():
+        return {}
+    try:
+        data = json.loads(CHECKED_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_checked(data):
+    CHECKED_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def record_checked(names):
+    """把本批已拉过的联系人写入记录，避免后续批次重复勾选"""
+    if not names:
+        return
+    data = load_checked()
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    for n in names:
+        data[norm_name(n)] = {"name": n, "checked_at": ts}
+    save_checked(data)
+
+
 def open_picker(cfg):
     """打开「发起群聊」选人弹窗；用 OCR 判断菜单是否已展开"""
     pts = cfg["points"]
@@ -362,7 +420,7 @@ def resolve_button(cfg, key, keywords, exclude=(), exact=True):
     return cfg["points"].get(key), False
 
 
-def leave_group(cfg):
+def leave_group(cfg, selected=()):
     """建群成功后自动「退出群聊 + 清空聊天记录」，全程不发任何消息。
 
     微信 4.1.5 实测流程：右上角「…」→ 详情面板滚到底 →「退出群聊」
@@ -379,6 +437,20 @@ def leave_group(cfg):
     right_panel = (wx + int(ww * 0.6), wy, wx + ww, wy + wh)
 
     items = ocr(capture())
+    if not ocr_find(items, ("加入群聊", "邀请你加入"), region=region):
+        # 新群可能未自动切换（其他会话新消息会把列表顶下去），按本次勾选昵称在会话列表定位
+        left = (wx, wy, wx + 280, wy + wh)
+        for n in selected:
+            for key in name_keys(n):
+                hit = ocr_find(items, (key,), region=left)
+                if hit and "已退出" not in hit[0]:
+                    log(f"  [退群] 在会话列表中定位新群：{hit[0]}")
+                    click_point(int(hit[1]), int(hit[2]))
+                    time.sleep(0.7)
+                    items = ocr(capture())
+                    break
+            if ocr_find(items, ("加入群聊", "邀请你加入"), region=region):
+                break
     if not ocr_find(items, ("加入群聊", "邀请你加入"), region=region):
         log("  [退群] 未检测到新建群聊界面，跳过自动退群。")
         return False
@@ -444,6 +516,130 @@ def leave_group(cfg):
         return False
 
 
+def pause_manual(msg):
+    """需要人工介入时暂停；非交互环境（无 stdin）直接安全退出"""
+    try:
+        input(msg)
+    except EOFError:
+        log("  非交互环境无法等待人工确认，已停止后续批次。")
+        sys.exit(1)
+
+
+def finish_batch(selected, cfg, auto_mark=False, auto_leave=True):
+    """点击「完成」建群 → 读取提示 → 处理提示弹窗 → 自动退群 → 记录已核查名单"""
+    d = cfg["ui_delay"]
+    # 4.1.5 按钮为「完成」；3.8.7 为右上角「发起群聊」，按优先级匹配，避免命中弹窗标题
+    done, from_ocr = resolve_button(cfg, "done", ("完成",), exclude=("已选择",))
+    if not from_ocr:
+        done, from_ocr = resolve_button(cfg, "done", ("发起群聊",), exclude=("已选择",))
+    log(f"  点击确认按钮 {done}（{'OCR 识别' if from_ocr else '配置回退'}）")
+    click_point(*done)
+    time.sleep(d + 0.8)
+
+    p = capture()
+    items = ocr(p)
+    region = window_region()
+    prompt_lines = [
+        t for t, x, y, w, h in items
+        if (not region or region[0] <= x + w / 2 <= region[2] and region[1] <= y + h / 2 <= region[3])
+        and any(k in t for k in PROMPT_KEYWORDS)
+        and not any(e in t for e in PROMPT_EXCLUDE)
+    ]
+    batch_text = "\n".join(prompt_lines)
+    with PROMPT_LOG.open("a", encoding="utf-8") as f:
+        f.write(f"\n=== {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} 批次 ===\n")
+        f.write(batch_text + "\n")
+    log("本批界面提示：" + ("；".join(prompt_lines) if prompt_lines else "无（可能全部邀请成功）"))
+
+    if any(k in batch_text for k in RISK_KEYWORDS):
+        log("!! 检测到微信风控提示，已立即停止后续批次，请稍后再试。")
+        sys.exit(2)
+
+    # 只有真正出现提示弹窗时才点「确定」，避免误点进聊天窗口
+    ok_btn = ocr_find(items, DIALOG_OK_KEYWORDS, region=window_region(), exact=True)
+    if ok_btn:
+        click_point(int(ok_btn[1]), int(ok_btn[2]))
+        time.sleep(d)
+    else:
+        log("  未发现提示弹窗，跳过点击确定。")
+
+    if auto_mark and TRACKER.exists() and batch_text.strip():
+        subprocess.run([sys.executable, str(TRACKER), "parse", "--text", batch_text], check=False)
+
+    if auto_leave and cfg.get("auto_leave", True):
+        if not leave_group(cfg, selected):
+            pause_manual(">> 自动退群未完成，请手动「退出群聊」（切勿发消息），完成后按回车继续... ")
+    else:
+        pause_manual(">> 请在微信里手动「删除并退出」刚建的群（切勿发消息），完成后按回车继续下一批... ")
+
+    record_checked(selected)
+    log(f"  已将本批 {len(selected)} 人记入已核查名单（wechat_checked_names.json）。")
+
+
+def list_rows(items, pw, ph):
+    """提取选人弹窗左半区联系人行（坐标为相对弹窗），返回 [(昵称, cx, cy), ...]"""
+    rows = []
+    for t, x, y, w, h in items:
+        name = t.strip()
+        cx, cy = x + w / 2, y + h / 2
+        # 昵称列 x >= 82 可避开更靠左的分组标题与单选圆圈；y 上限避开底部按钮
+        if not (82 <= cx <= 320 and 155 <= cy <= 470):
+            continue
+        if any(k in name for k in GROUP_TITLES) or any(k in name for k in ("星标", "已选择", "完成", "取消")):
+            continue
+        if len(name) <= 2 and cx < 85 and (name.isalpha() or not any("\u4e00" <= ch <= "\u9fff" for ch in name)):
+            continue  # 拼音字母分组标题（A/B/C...，x 约 52）
+        rows.append((name, cx, cy))
+    return sorted(rows, key=lambda r: r[2])
+
+
+def collect_list_batch(cfg, batch_size, only_names=None, dry=False, max_scrolls=25):
+    """按通讯录列表顺序直接勾选左侧圆圈，跳过已核查名单，勾满一批为止"""
+    checked = load_checked()
+    only = {norm_name(n) for n in only_names} if only_names else None
+    if dry:
+        log(f"  [模拟] 按列表顺序勾选最多 {batch_size} 人（已核查 {len(checked)} 人将自动跳过）")
+        return []
+    activate_wechat()
+    open_picker(cfg)
+    picker = picker_window()
+    if not picker:
+        log("  未找到选人弹窗，跳过本批。")
+        return []
+    px, py, pw, ph = picker
+    time.sleep(0.5)  # 等列表数据加载
+    selected, seen = [], set()
+    scrolls, stalled = 0, 0
+    while len(selected) < batch_size and scrolls <= max_scrolls:
+        rows = list_rows(ocr_crop(px, py, pw, ph), pw, ph)
+        before = [r[0] for r in rows]
+        for name, cx, cy in rows:
+            key = norm_name(name)
+            if key in checked or key in seen or (only and key not in only):
+                continue
+            click_point(px + 31, py + cy)  # 左侧单选圆圈（相对弹窗左上角 x=31）
+            time.sleep(0.15)
+            selected.append(name)
+            seen.add(key)
+            log(f"    勾选 {name}")
+            if len(selected) >= batch_size:
+                break
+        if len(selected) >= batch_size:
+            break
+        ui("scroll", px + 150, py + 300, -350)
+        time.sleep(0.45)
+        scrolls += 1
+        after = [r[0] for r in list_rows(ocr_crop(px, py, pw, ph), pw, ph)]
+        if not after or set(after) == set(before):
+            stalled += 1
+            if stalled >= 2:
+                log("  列表已滚到底，停止勾选。")
+                break
+        else:
+            stalled = 0
+    return selected
+
+
 def run_batch(names, cfg, dry=False, auto_mark=False, auto_leave=True):
     pts = cfg["points"]
     d = cfg["ui_delay"]
@@ -469,48 +665,7 @@ def run_batch(names, cfg, dry=False, auto_mark=False, auto_leave=True):
             click_point(*cancel)
         return
 
-    # 4.1.5 按钮为「完成」；3.8.7 为右上角「发起群聊」，按优先级匹配，避免命中弹窗标题
-    done, from_ocr = resolve_button(cfg, "done", ("完成",), exclude=("已选择",))
-    if not from_ocr:
-        done, from_ocr = resolve_button(cfg, "done", ("发起群聊",), exclude=("已选择",))
-    log(f"  点击确认按钮 {done}（{'OCR 识别' if from_ocr else '配置回退'}）")
-    click_point(*done)
-    time.sleep(d + 0.8)
-
-    p = capture()
-    items = ocr(p)
-    region = window_region()
-    prompt_lines = [
-        t for t, x, y, w, h in items
-        if (not region or region[0] <= x + w / 2 <= region[2] and region[1] <= y + h / 2 <= region[3])
-        and any(k in t for k in PROMPT_KEYWORDS)
-    ]
-    batch_text = "\n".join(prompt_lines)
-    with PROMPT_LOG.open("a", encoding="utf-8") as f:
-        f.write(f"\n=== {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} 批次 ===\n")
-        f.write(batch_text + "\n")
-    log("本批界面提示：" + ("；".join(prompt_lines) if prompt_lines else "无（可能全部邀请成功）"))
-
-    if any(k in batch_text for k in RISK_KEYWORDS):
-        log("!! 检测到微信风控提示，已立即停止后续批次，请稍后再试。")
-        sys.exit(2)
-
-    # 只有真正出现提示弹窗时才点「确定」，避免误点进聊天窗口
-    ok_btn = ocr_find(items, DIALOG_OK_KEYWORDS, region=window_region(), exact=True)
-    if ok_btn:
-        click_point(int(ok_btn[1]), int(ok_btn[2]))
-        time.sleep(d)
-    else:
-        log("  未发现提示弹窗，跳过点击确定。")
-
-    if auto_mark and TRACKER.exists() and batch_text.strip():
-        subprocess.run([sys.executable, str(TRACKER), "parse", "--text", batch_text], check=False)
-
-    if auto_leave and cfg.get("auto_leave", True):
-        if not leave_group(cfg):
-            input(">> 自动退群未完成，请手动「退出群聊」（切勿发消息），完成后按回车继续... ")
-    else:
-        input(">> 请在微信里手动「删除并退出」刚建的群（切勿发消息），完成后按回车继续下一批... ")
+    finish_batch(selected, cfg, auto_mark=auto_mark, auto_leave=auto_leave)
 
 
 def main():
@@ -519,6 +674,8 @@ def main():
 
     sub.add_parser("check", help="检查截屏、OCR 与鼠标事件能力")
     sub.add_parser("probe", help="截图识别当前界面并同步坐标")
+    p_hist = sub.add_parser("history", help="查看/重置已核查名单（防重复拉人）")
+    p_hist.add_argument("--reset", action="store_true", help="清空已核查记录")
     p_point = sub.add_parser("point", help="标定一个控件坐标")
     p_point.add_argument("name", choices=POINTS)
     p_point.add_argument("x", type=int)
@@ -534,7 +691,9 @@ def main():
 
     for cmd in ("dry-run", "run"):
         q = sub.add_parser(cmd, help="预览或执行批量核查")
-        q.add_argument("--names", required=True, help="待查昵称文件，每行一个")
+        q.add_argument("--mode", choices=["list", "search"], default="list",
+                       help="list=按通讯录列表顺序直接勾选（默认）；search=按名单逐个搜索")
+        q.add_argument("--names", help="待查昵称文件；list 模式下可选作过滤，search 模式必填")
         q.add_argument("--confirm", action="store_true", help="执行时必须显式确认已知封号风险")
         q.add_argument("--auto-mark", action="store_true", help="自动把本批识别文本交给 tracker 标记")
         q.add_argument("--no-leave", action="store_true", help="关闭自动退群，改为每批手动退出")
@@ -575,32 +734,65 @@ def main():
             cfg["select_mode"] = args.select_mode
         save_config(cfg)
         print(json.dumps(cfg, ensure_ascii=False, indent=2))
+    elif args.cmd == "history":
+        if args.reset:
+            save_checked({})
+            print("已清空已核查名单（wechat_checked_names.json）。")
+            return
+        data = load_checked()
+        print(f"已核查 {len(data)} 人（记录文件：{CHECKED_FILE}）")
+        for key in sorted(data, key=lambda k: data[k].get("checked_at", "")):
+            print(f"  {data[key].get('name', key)}  |  {data[key].get('checked_at', '')}")
     else:
         cfg = sync_points(cfg)
         save_config(cfg)
         if not check_ready(cfg):
             sys.exit(1)
-        names = load_names(args.names)
-        if not names:
-            print("名单为空。")
+        names = load_names(args.names) if args.names else []
+        if args.mode == "search" and not names:
+            print("search 模式需要用 --names 提供待查昵称文件。")
             sys.exit(1)
-        names = names[:cfg["max_per_run"]]
         batch_size = min(cfg["batch_size"], 30)
-        batches = [names[i:i + batch_size] for i in range(0, len(names), batch_size)]
-        print(f"共 {len(names)} 人，每批 {batch_size} 人，分 {len(batches)} 批。")
+        max_batches = max(1, -(-cfg["max_per_run"] // batch_size))
+        dry = args.cmd == "dry-run"
         if args.cmd == "run" and not args.confirm:
             print("执行需加 --confirm，表示你已知悉违反微信使用规范及潜在封号风险。")
             sys.exit(1)
         if args.cmd == "run":
             print("自动化过程中不要动鼠标键盘；脚本不会发送任何消息。")
-        dry = args.cmd == "dry-run"
-        for idx, batch in enumerate(batches):
-            run_batch(batch, cfg, dry=dry, auto_mark=args.auto_mark,
-                      auto_leave=not args.no_leave)
-            if not dry and idx < len(batches) - 1 and cfg["batch_pause"] > 0 and not args.no_pause:
-                pause = cfg["batch_pause"] + random.uniform(0, 2)
-                log(f"批次间等待 {pause:.1f} 秒以降低风控概率...")
-                time.sleep(pause)
+        if args.mode == "list":
+            checked = load_checked()
+            only = [n for n in names if norm_name(n) not in checked] if names else None
+            print(f"列表模式：每批 {batch_size} 人，最多 {max_batches} 批，"
+                  f"已核查 {len(checked)} 人将自动跳过"
+                  + (f"，仅勾选名单内剩余 {len(only)} 人。" if only is not None else "。"))
+            for idx in range(1 if dry else max_batches):
+                if only is not None and not only:
+                    break
+                if dry:
+                    collect_list_batch(cfg, batch_size, only_names=only, dry=True)
+                else:
+                    selected = collect_list_batch(cfg, batch_size, only_names=only)
+                    if not selected:
+                        log("本批未勾选到新联系人，结束。")
+                        break
+                    finish_batch(selected, cfg, auto_mark=args.auto_mark,
+                                 auto_leave=not args.no_leave)
+                if not dry and idx < max_batches - 1 and cfg["batch_pause"] > 0 and not args.no_pause:
+                    pause = cfg["batch_pause"] + random.uniform(0, 2)
+                    log(f"批次间等待 {pause:.1f} 秒以降低风控概率...")
+                    time.sleep(pause)
+        else:
+            names = names[:cfg["max_per_run"]]
+            batches = [names[i:i + batch_size] for i in range(0, len(names), batch_size)]
+            print(f"搜索模式：共 {len(names)} 人，每批 {batch_size} 人，分 {len(batches)} 批。")
+            for idx, batch in enumerate(batches):
+                run_batch(batch, cfg, dry=dry, auto_mark=args.auto_mark,
+                          auto_leave=not args.no_leave)
+                if not dry and idx < len(batches) - 1 and cfg["batch_pause"] > 0 and not args.no_pause:
+                    pause = cfg["batch_pause"] + random.uniform(0, 2)
+                    log(f"批次间等待 {pause:.1f} 秒以降低风控概率...")
+                    time.sleep(pause)
         log("全部批次完成。")
 
 
