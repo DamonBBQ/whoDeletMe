@@ -11,6 +11,7 @@ import Vision
 //   mac_ui.swift ocr PNG路径         # 对截图做文字识别，输出 文本 | x,y,w,h（像素坐标）
 //   mac_ui.swift windows             # 列出所有窗口：owner | x,y,w,h | title
 //   mac_ui.swift color PNG X Y       # 读取截图像素颜色，输出 r,g,b
+//   mac_ui.swift scroll X Y DELTA    # 滚动（DELTA 负值向下、正值向上）
 
 func post(_ event: CGEvent?) {
     guard let e = event else { exit(1) }
@@ -118,6 +119,18 @@ case "color":
     let bytes = [UInt8](data)
     let b = bytes[offset], g = bytes[offset + 1], r = bytes[offset + 2]
     print("\(r),\(g),\(b)")
+
+case "scroll":
+    guard args.count >= 5, let x = number(args[2]), let y = number(args[3]),
+          let delta = Int(args[4]) else { exit(2) }
+    let p = CGPoint(x: x, y: y)
+    post(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left))
+    usleep(60000)
+    if let e = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+                       wheel1: Int32(delta), wheel2: 0, wheel3: 0) {
+        e.post(tap: .cghidEventTap)
+    }
+    print("scrolled \(x),\(y) \(delta)")
 
 case "windows":
     let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []

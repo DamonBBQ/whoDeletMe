@@ -1,4 +1,4 @@
-# whoDeletMe — macOS 微信「谁删了我」半自动核查工具
+# whoDeletMe — macOS 微信「谁删了我」自动核查工具
 
 通过微信自带的「发起群聊」机制，批量核查哪些好友已经把你删除，并把结果标记、导出。
 
@@ -14,7 +14,7 @@
 3. 点击「发起群聊」确认，微信会提示无法邀请的好友（即已删除你的人）；
 4. 通过截图 + Vision OCR 读取提示文本，写入 `wechat_prompts.log`；
 5. `wechat_deleted_tracker.py` 解析提示文本中的昵称，记录状态并导出 CSV / Markdown；
-6. 每批结束后**暂停**，由你手动「删除并退出」刚建的群（全程不发消息）。
+6. 每批结束后**自动退出并删除刚建的群聊**：右上角「…」→ 详情底部「退出群聊」→ 勾选「清空聊天记录」并确认 → 删除本地会话，全程不发消息、无需人工干预。若自动退群失败，脚本会暂停并提示手动处理。
 
 ## 环境要求
 
@@ -43,8 +43,8 @@ python3 wechat_group_check_mac.py probe
 # 4. 先空跑一遍确认流程
 python3 wechat_group_check_mac.py dry-run --names names.txt
 
-# 5. 正式执行（确认已知封号风险）
-python3 wechat_group_check_mac.py run --names names.txt --confirm
+# 5. 正式执行（确认已知封号风险；每批自动退群、--auto-mark 自动解析本批结果）
+python3 wechat_group_check_mac.py run --names names.txt --confirm --auto-mark
 
 # 6. 解析提示文本、标记并导出结果
 python3 wechat_deleted_tracker.py parse --file wechat_prompts.log
@@ -69,6 +69,7 @@ python3 wechat_deleted_tracker.py export
 | `search` | 弹窗左上角 | (165, 35) | 选人弹窗搜索框 |
 | `done` | 弹窗左上角 | (605, 494) | 右下角绿色「完成」（OCR 优先） |
 | `dialog_ok` / `cancel` | 弹窗左上角 | (425, 494) | 提示「确定」/ 选人「取消」（OCR 优先） |
+| `group_more` | 主窗口左上角 | (1063, 32) | 群聊右上角「…」，用于自动退群 |
 
 昵称通过剪贴板粘贴输入（支持中文与特殊字符）；搜索结果第一个单选圆圈相对搜索框中心偏移 `(-133, +85)`，点击前会用 OCR 校验结果是否包含目标昵称，避免误勾。
 
@@ -128,7 +129,7 @@ Host github.com
 | `point NAME X Y` | 标定控件坐标（NAME 见上表） |
 | `config [--batch-size N] [--select-mode radio\|return] [--ui-delay S] [--search-delay S] [--batch-pause S] [--max-per-run N]` | 调整批次、延迟与单次上限 |
 | `dry-run --names FILE` | 空跑预览，不操作微信 |
-| `run --names FILE --confirm [--auto-mark] [--no-pause]` | 执行核查，`--auto-mark` 自动解析本批提示；批次间默认随机等待 5～7 秒，检测到风控提示立即中止 |
+| `run --names FILE --confirm [--auto-mark] [--no-leave] [--no-pause]` | 执行核查；默认每批自动退群并删除会话，`--auto-mark` 自动解析本批提示，`--no-leave` 改为手动退群；批次间随机等待 5～7 秒，检测到风控提示立即中止 |
 
 **wechat_deleted_tracker.py**（纯本地记录，不接触微信）
 
@@ -144,7 +145,7 @@ Host github.com
 ## 文件说明
 
 - `wechat_group_check_mac.py` — 主流程：窗口定位、坐标同步、批量勾选、OCR 读取提示
-- `mac_ui.swift` — CoreGraphics 鼠标/键盘事件、窗口列表、Vision OCR 辅助工具（首次运行自动编译为 `.mac_ui_bin`）
+- `mac_ui.swift` — CoreGraphics 鼠标/键盘/滚动事件、窗口列表、Vision OCR 辅助工具（首次运行自动编译为 `.mac_ui_bin`）
 - `wechat_deleted_tracker.py` — 提示文本解析、状态记录、CSV / Markdown 导出
 - `names.txt.example` — 待查昵称文件示例
 - 运行期生成的文件（均已 gitignore）：`wechat_check_config.json`、`wechat_prompts.log`、`wechat_group_check.log`、`wechat_check_records.json`、`wechat_deleted_result.csv/.md`、`wechat_screen.png`、`wechat_ax_probe.txt`
@@ -157,3 +158,4 @@ Host github.com
 - **OCR 识别有错别字**：Vision 对昵称可能识别不准，导出前请人工核对名单；`parse --literal` 可直接把纯名单当输入。
 - **没找到微信窗口**：先把微信窗口从最小化恢复，确保窗口完整在屏幕内，再运行 `probe`。
 - **提示「操作频繁」**：脚本会立即中止，请隔一段时间再跑，并适当调大 `batch_pause`、调小 `batch_size`。
+- **自动退群失败**：脚本会暂停并提示手动「退出群聊」（切勿发消息）；可运行 `probe` 后用 `point group_more X Y` 重新标定右上角「…」，或临时加 `--no-leave` 关闭自动退群。

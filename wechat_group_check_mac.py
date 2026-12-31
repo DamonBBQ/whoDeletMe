@@ -38,7 +38,7 @@ PROBE_FILE = BASE / "wechat_ax_probe.txt"
 SCREEN_FILE = BASE / "wechat_screen.png"
 TRACKER = BASE / "wechat_deleted_tracker.py"
 
-POINTS = ["plus", "new_group", "search", "done", "dialog_ok", "cancel"]
+POINTS = ["plus", "new_group", "search", "done", "dialog_ok", "cancel", "group_more"]
 POINT_DESC = {
     "plus": "主界面搜索框右侧「+」新建按钮",
     "new_group": "弹出菜单中的「发起群聊」",
@@ -46,6 +46,7 @@ POINT_DESC = {
     "done": "选人弹窗「完成 / 发起群聊」确认按钮（OCR 优先）",
     "dialog_ok": "无法邀请提示弹窗的「确定」按钮（OCR 优先）",
     "cancel": "选人弹窗「取消」按钮（OCR 优先）",
+    "group_more": "群聊界面右上角「…」按钮（用于自动退群）",
 }
 
 # 微信 4.1.5 实测偏移
@@ -53,6 +54,7 @@ POINT_DESC = {
 WINDOW_OFFSETS = {
     "plus": [244, 33],
     "new_group": [247, 82],
+    "group_more": [1063, 32],  # 群聊界面右上角「…」（相对主窗口左上角）
 }
 PICKER_OFFSETS = {
     "search": [165, 35],
@@ -71,11 +73,13 @@ DEFAULT_CONFIG = {
     "new_group_double_click": False,  # 4.1.5 由 OCR 判断是否已展开菜单
     "batch_pause": 5.0,       # 批次之间随机等待，降低风控概率
     "max_per_run": 100,       # 单次运行最多处理人数
+    "auto_leave": True,       # 每批建群后自动「退出群聊 + 清空聊天记录」，不发消息
     "window_offsets": WINDOW_OFFSETS,
     "picker_offsets": PICKER_OFFSETS,
     "points": {
         "plus": [1523 + 244, 386 + 33],
         "new_group": [1523 + 247, 386 + 82],
+        "group_more": [1523 + 1063, 386 + 32],
         "search": [1483 + 165, 558 + 35],
         "done": [1483 + 605, 558 + 494],
         "dialog_ok": [1483 + 425, 558 + 494],
@@ -331,9 +335,12 @@ def select_contact(name, cfg, dry=False):
     time.sleep(cfg["search_delay"])
 
     items = ocr(capture())
-    # 校验搜索结果是否包含目标昵称，避免同名/群聊误勾
+    # 校验搜索结果是否包含目标昵称（必须位于搜索框下方，避免把搜索框自身文字当成结果）
+    reg = window_region()
+    if reg:
+        reg = (reg[0], sy + 55, reg[2], reg[3])
     hit = ocr_find(items, (name,), exclude=("搜索", "已选择", "完成", "取消", "发起群聊"),
-                   region=window_region())
+                   region=reg)
     if not hit:
         log(f"    [跳过] 未搜到「{name}」或 OCR 未识别，请人工核对")
         return False
@@ -355,7 +362,89 @@ def resolve_button(cfg, key, keywords, exclude=(), exact=True):
     return cfg["points"].get(key), False
 
 
-def run_batch(names, cfg, dry=False, auto_mark=False):
+def leave_group(cfg):
+    """建群成功后自动「退出群聊 + 清空聊天记录」，全程不发任何消息。
+
+    微信 4.1.5 实测流程：右上角「…」→ 详情面板滚到底 →「退出群聊」
+    → 勾选「清空聊天记录」→ 红色「确定」→ 如会话残留再点一次「清空聊天记录」。
+    Vision 无法识别红色「确定」，以同弹窗内「取消」为锚点右移 121px。
+    """
+    d = cfg["ui_delay"]
+    win = wechat_window()
+    if not win:
+        log("  [退群] 未找到微信主窗口，跳过自动退群。")
+        return False
+    wx, wy, ww, wh = win
+    region = (wx, wy, wx + ww, wy + wh)
+    right_panel = (wx + int(ww * 0.6), wy, wx + ww, wy + wh)
+
+    items = ocr(capture())
+    if not ocr_find(items, ("加入群聊", "邀请你加入"), region=region):
+        log("  [退群] 未检测到新建群聊界面，跳过自动退群。")
+        return False
+
+    try:
+        click_point(*cfg["points"]["group_more"])
+        time.sleep(d + 0.4)
+        items = ocr(capture())
+        if not ocr_find(items, ("群聊名称", "查找聊天内容"), region=right_panel, exact=True):
+            log("  [退群] 群聊详情未打开，跳过自动退群，请手动处理。")
+            return False
+
+        # 在右侧详情面板向下滚动，直到出现「退出群聊 / 删除并退出」
+        sx, sy = wx + int(ww * 0.84), wy + int(wh * 0.55)
+        leave = None
+        for _ in range(6):
+            items = ocr(capture())
+            leave = ocr_find(items, ("退出群聊", "删除并退出"), region=right_panel, exact=True)
+            if leave:
+                break
+            ui("scroll", sx, sy, -400)
+            time.sleep(0.35)
+        if not leave:
+            log("  [退群] 未找到「退出群聊」按钮，请手动退出该群。")
+            return False
+
+        log(f"  [退群] 点击「{leave[0]}」({int(leave[1])}, {int(leave[2])})")
+        click_point(int(leave[1]), int(leave[2]))
+        time.sleep(d + 0.4)
+
+        items = ocr(capture())
+        cancel = ocr_find(items, ("取消",), region=region, exact=True)
+        if not cancel:
+            log("  [退群] 未找到确认弹窗，请手动确认退出。")
+            return False
+        cx, cy = cancel[1], cancel[2]
+        clear_opt = next(
+            (it for it in items if it[0].strip() == "清空聊天记录" and abs(it[2] - cy) < 100),
+            None,
+        )
+        if clear_opt:
+            click_point(int(cx + 15), int(cy - 49))  # 勾选「清空聊天记录」
+            time.sleep(0.15)
+        click_point(int(cx + 121), int(cy))          # 红色「确定」
+        time.sleep(d + 0.6)
+
+        # 退群后详情面板底部通常变为「删除聊天」（部分版本为「清空聊天记录」），点一次清掉会话
+        items = ocr(capture())
+        clear = ocr_find(items, ("删除聊天", "清空聊天记录"), region=right_panel, exact=True)
+        if clear:
+            click_point(int(clear[1]), int(clear[2]))
+            time.sleep(0.35)
+            items = ocr(capture())
+            ok = ocr_find(items, ("确定",), region=region, exact=True)
+            if ok:
+                click_point(int(ok[1]), int(ok[2]))
+                time.sleep(0.35)
+        key_code(53)  # Esc 收起群聊详情面板，避免影响下一批
+        log("  [退群] 已自动退出群聊并删除本地会话（未发送任何消息）。")
+        return True
+    except Exception as e:
+        log(f"  [退群] 自动退群失败：{e}，请手动删除刚建的群。")
+        return False
+
+
+def run_batch(names, cfg, dry=False, auto_mark=False, auto_leave=True):
     pts = cfg["points"]
     d = cfg["ui_delay"]
     log(f"开始一批，共 {len(names)} 人：" + "、".join(names))
@@ -364,7 +453,7 @@ def run_batch(names, cfg, dry=False, auto_mark=False):
         for n in names:
             select_contact(n, cfg, dry=True)
         log("  [模拟] OCR 定位「完成」按钮，读取提示，OCR 定位「确定」按钮")
-        log("  [模拟] 请手动删除并退出群聊（不要发消息）")
+        log("  [模拟] 自动退出群聊并清空聊天记录（不要发消息）")
         return
 
     activate_wechat()
@@ -417,7 +506,11 @@ def run_batch(names, cfg, dry=False, auto_mark=False):
     if auto_mark and TRACKER.exists() and batch_text.strip():
         subprocess.run([sys.executable, str(TRACKER), "parse", "--text", batch_text], check=False)
 
-    input(">> 请在微信里手动「删除并退出」刚建的群（切勿发消息），完成后按回车继续下一批... ")
+    if auto_leave and cfg.get("auto_leave", True):
+        if not leave_group(cfg):
+            input(">> 自动退群未完成，请手动「退出群聊」（切勿发消息），完成后按回车继续... ")
+    else:
+        input(">> 请在微信里手动「删除并退出」刚建的群（切勿发消息），完成后按回车继续下一批... ")
 
 
 def main():
@@ -444,6 +537,7 @@ def main():
         q.add_argument("--names", required=True, help="待查昵称文件，每行一个")
         q.add_argument("--confirm", action="store_true", help="执行时必须显式确认已知封号风险")
         q.add_argument("--auto-mark", action="store_true", help="自动把本批识别文本交给 tracker 标记")
+        q.add_argument("--no-leave", action="store_true", help="关闭自动退群，改为每批手动退出")
         q.add_argument("--no-pause", action="store_true", help="取消批次间随机等待（仅测试用）")
 
     args = p.parse_args()
@@ -501,7 +595,8 @@ def main():
             print("自动化过程中不要动鼠标键盘；脚本不会发送任何消息。")
         dry = args.cmd == "dry-run"
         for idx, batch in enumerate(batches):
-            run_batch(batch, cfg, dry=dry, auto_mark=args.auto_mark)
+            run_batch(batch, cfg, dry=dry, auto_mark=args.auto_mark,
+                      auto_leave=not args.no_leave)
             if not dry and idx < len(batches) - 1 and cfg["batch_pause"] > 0 and not args.no_pause:
                 pause = cfg["batch_pause"] + random.uniform(0, 2)
                 log(f"批次间等待 {pause:.1f} 秒以降低风控概率...")
